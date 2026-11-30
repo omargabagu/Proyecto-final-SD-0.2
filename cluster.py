@@ -19,6 +19,7 @@ import uuid
 from datetime import datetime
 
 from eleccion_maestro import EleccionMaestro
+from ricart_agrawala import RicartAgrawala
 
 PORT = 5000
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -72,6 +73,7 @@ class NodoCluster:
         self.maestro_id = None
         self.en_eleccion = False
         self.eleccion_maestro = EleccionMaestro(self)
+        self.exclusion_ventas = RicartAgrawala(self.mi_id, self.directorio)
         self.fallos_consecutivos = {nid: 0 for nid in self.directorio if nid != self.mi_id}
         self.nodos_caidos = set()
 
@@ -220,6 +222,9 @@ class NodoCluster:
         if tipo == "COORDINADOR":
             return self.eleccion_maestro.recibir_coordinador(origen, datos.get("maestro_id"))
 
+        if tipo in ("RA_REQUEST", "RA_REPLY"):
+            return self._procesar_exclusion_ventas(tipo, origen, datos)
+
         if tipo == "SOLICITUD_OPERACION":
             if not self.soy_maestro:
                 return {"tipo": "RESULTADO_OPERACION", "exito": False, "detalle": "Este nodo no es maestro"}
@@ -367,6 +372,56 @@ class NodoCluster:
 
     def coordinar_consenso(self, operacion, payload):
         """Ejecuta el protocolo de consenso por mayoría (3/4): validar -> votar -> commit."""
+        if operacion != "COMPRAR_UNIDAD":
+            return self._coordinar_consenso(operacion, payload)
+
+        try:
+            return self.exclusion_ventas.ejecutar(
+                uuid.uuid4().hex, self._pedir_permiso_venta, self._enviar_permiso_venta,
+                lambda: self._coordinar_compra(payload), espera=10.0,
+            )
+        except TimeoutError as exc:
+            return False, str(exc), None
+
+    def _coordinar_compra(self, payload):
+        if not self.soy_maestro:
+            return False, "El nodo dejó de ser maestro antes de coordinar la compra", None
+        return self._coordinar_consenso("COMPRAR_UNIDAD", payload)
+
+    def _procesar_exclusion_ventas(self, tipo, origen, datos):
+        reloj = datos.get("reloj")
+        solicitud = datos.get("solicitud")
+        if (origen not in self.exclusion_ventas.vecinos or type(reloj) is not int
+                or reloj < 0 or not isinstance(solicitud, str) or not solicitud):
+            return {"tipo": "ERROR", "detalle": "Mensaje de exclusión mutua inválido"}
+
+        if tipo == "RA_REPLY":
+            self.exclusion_ventas.recibir_permiso(origen, reloj, solicitud)
+            return {"tipo": "ACK"}
+
+        reloj_permiso = self.exclusion_ventas.recibir_solicitud(origen, reloj, solicitud)
+        if reloj_permiso is None:
+            return {"tipo": "RA_DIFERIDO", "solicitud": solicitud}
+        return {"tipo": "RA_REPLY", "solicitud": solicitud, "reloj": reloj_permiso}
+
+    def _pedir_permiso_venta(self, destino, reloj, solicitud):
+        respuesta = self.enviar_paquete(destino, {
+            "tipo": "RA_REQUEST", "datos": {"reloj": reloj, "solicitud": solicitud},
+        })
+        if not respuesta or respuesta.get("solicitud") != solicitud:
+            return False
+        if respuesta.get("tipo") == "RA_DIFERIDO":
+            return True
+        if respuesta.get("tipo") == "RA_REPLY":
+            return self._procesar_exclusion_ventas("RA_REPLY", destino, respuesta)["tipo"] == "ACK"
+        return False
+
+    def _enviar_permiso_venta(self, destino, reloj, solicitud):
+        self.enviar_paquete(destino, {
+            "tipo": "RA_REPLY", "datos": {"reloj": reloj, "solicitud": solicitud},
+        })
+
+    def _coordinar_consenso(self, operacion, payload):
         with self.consenso_lock:
             tx_id = f"tx-{uuid.uuid4().hex[:8]}"
             payload_resuelto = dict(payload)
