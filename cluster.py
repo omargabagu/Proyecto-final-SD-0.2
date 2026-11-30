@@ -305,25 +305,33 @@ class NodoCluster:
 
     def _verificar_maestro(self):
         """Comprueba si el maestro responde; tras FALLOS_PARA_CAIDA inicia elección Bully."""
-        if self.maestro_id is None or self.maestro_id == self.mi_id:
-            return
-        resp = self.enviar_paquete(self.maestro_id, {"tipo": "HEARTBEAT"}, timeout=2.0)
-        if resp and resp.get("tipo") == "HEARTBEAT_ACK":
-            self.fallos_consecutivos[self.maestro_id] = 0
-        else:
-            self.fallos_consecutivos[self.maestro_id] += 1
-            if self.fallos_consecutivos[self.maestro_id] >= FALLOS_PARA_CAIDA:
-                caido = self.maestro_id
-                self.fallos_consecutivos[caido] = 0
-                self.nodos_caidos.add(caido)
-                self.log_consenso(f"FALLA_DETECTADA Maestro Nodo {caido}")
-                self.imprimir(f"\n[!] Maestro Nodo {caido} no responde. Iniciando elección Bully...")
-                self.iniciar_eleccion_bully()
-                # Si este nodo ganó la elección, redistribuye el inventario del maestro anterior.
-                if self.soy_maestro:
-                    cb_caida = self.callbacks.get("on_nodo_caido")
-                    if cb_caida:
-                        cb_caida(caido)
+        with self.estado_lock:
+            maestro = self.maestro_id
+            if maestro is None or maestro == self.mi_id:
+                return
+
+        resp = self.enviar_paquete(maestro, {"tipo": "HEARTBEAT"}, timeout=2.0)
+        with self.estado_lock:
+            if self.maestro_id != maestro:
+                return
+            if resp and resp.get("tipo") == "HEARTBEAT_ACK":
+                self.fallos_consecutivos[maestro] = 0
+                return
+            self.fallos_consecutivos[maestro] += 1
+            if self.fallos_consecutivos[maestro] < FALLOS_PARA_CAIDA:
+                return
+            self.fallos_consecutivos[maestro] = 0
+
+        self.log_consenso(f"FALLA_DETECTADA Maestro Nodo {maestro}")
+        self.imprimir(f"\n[!] Maestro Nodo {maestro} no responde. Iniciando elección Bully...")
+        self.iniciar_eleccion_bully()
+        with self.estado_lock:
+            if not self.soy_maestro or maestro in self.nodos_caidos:
+                return
+            self.nodos_caidos.add(maestro)
+        cb_caida = self.callbacks.get("on_nodo_caido")
+        if cb_caida:
+            cb_caida(maestro)
 
     def _verificar_sucursales(self):
         """El maestro sondea a cada sucursal e inicia redistribución o devolución ante cambios de estado."""
